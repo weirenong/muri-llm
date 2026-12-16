@@ -1,0 +1,9 @@
+.venv/
+data/raw/
+data/processed/*.bin
+data/processed/*.txt
+data/processed/*.jsonl
+checkpoints/
+logs/
+__pycache__/
+*.pyc
