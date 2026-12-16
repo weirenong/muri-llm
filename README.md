@@ -77,6 +77,34 @@ checkpoints/         muri-pre/, muri-sft/
 logs/                training logs
 ```
 
-## Results
+## Results (run 1, M2 Pro 16 GB)
 
-_(filled in after training)_
+| Stage | Steps | Tokens seen | Wall time | Val loss | Notes |
+|---|---|---|---|---|---|
+| Pretrain | 5000 | 82M | 1.77h | 4.84 (ppl 126) | train loss 9.26 → 3.70 |
+| SFT (masked) | 3000 | ~6.1M target tokens | 1.05h | 3.62 (ppl 37.5) | checkpoint best @ step 2750 |
+| Eval SFT | — | 8 batches | — | 3.65 | token acc 0.356 |
+
+Status: the pipeline trains end-to-end at ~12.9k tok/s, the model produces fluent English
+sentence shapes and learned the task format, but it is **heavily undertrained** (46M params
+on only ~88M tokens; typical small-LM recipes use 10–100× more tokens) and does not yet
+reliably follow the source. Engram residual gates stayed small (~0.0–0.1), so the lookup
+tables were barely used in this run.
+
+Sample (temp 0.5, top-k 30, repeat penalty 1.3):
+
+> Source: "Most people think they need to drink 8 glasses of water a day. But a 2022 study
+> of 5,600 people found no evidence for the 8x8 rule..."
+>
+> muri: "The number of cake in which a dog are still being closed by three days later after
+> the body was discovered at a house in Saskatchewan."
+
+Next steps to raise quality:
+1. **Scale tokens, not params**: continue pretraining to 300M–1B tokens (~6–24h awake on
+   this Mac) and SFT for 2–3 epochs over targets.
+2. **Fix Engram usage**: initialise `engram_gates` around 0.1–0.15 (or drop them and use
+   per-block gating) and verify table loss contribution with a twin run.
+3. **Sharpen data**: much more (plain → styled) tweet pairs (240k available, 18.8k used),
+   shorter source caps for SFT density, tighter English filter on tweets.
+4. **Resume on wake**: keep the Mac awake (`caffeinate -i`) during long runs — wall time
+   spikes when macOS sleeps mid-training.
