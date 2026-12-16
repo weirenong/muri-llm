@@ -71,7 +71,7 @@ class Attention(nn.Module):
         # zero-init residual projection (speedrun trick)
         self.wo.weight = mx.zeros_like(self.wo.weight)
 
-    def __call__(self, x: mx.array, mask=None, window: int = -1) -> mx.array:
+    def __call__(self, x: mx.array, mask=None, window: int = -1, cache=None, layer_idx: int = 0) -> mx.array:
         B, T, _ = x.shape
         q = self.wq(x).reshape(B, T, self.n_heads, self.head_dim).transpose(0, 2, 1, 3)
         k = self.wk(x).reshape(B, T, self.n_kv_heads, self.head_dim).transpose(0, 2, 1, 3)
@@ -80,8 +80,22 @@ class Attention(nn.Module):
         # QK-norm before RoPE
         q = self.q_norm(q)
         k = self.k_norm(k)
-        q = rope(q, self.head_dim, self.cfg.rope_theta)
-        k = rope(k, self.head_dim, self.cfg.rope_theta)
+        if cache is not None:
+            prev = cache[layer_idx]
+            offset = 0 if prev is None else prev[0].shape[2]
+            q = rope(q, self.head_dim, self.cfg.rope_theta, offset=offset)
+            k = rope(k, self.head_dim, self.cfg.rope_theta, offset=offset)
+            if prev is not None:
+                k = mx.concatenate([prev[0], k], axis=2)
+                v = mx.concatenate([prev[1], v], axis=2)
+            cache[layer_idx] = (k, v)
+            if T == 1:
+                mask = None
+            elif mask is None:
+                mask = "causal"
+        else:
+            q = rope(q, self.head_dim, self.cfg.rope_theta)
+            k = rope(k, self.head_dim, self.cfg.rope_theta)
 
         if self.n_kv_heads != self.n_heads:
             rep = self.n_heads // self.n_kv_heads
@@ -117,10 +131,10 @@ class Block(nn.Module):
         # learned scalar to mix the initial embedding back into the residual stream
         self.skip_gate = mx.zeros((1,))
 
-    def __call__(self, x: mx.array, x0: mx.array, mask=None, window: int = -1) -> mx.array:
+    def __call__(self, x: mx.array, x0: mx.array, mask=None, window: int = -1, cache=None, layer_idx: int = 0) -> mx.array:
         x = x + self.skip_gate * x0
         h = self.norm1(x)
-        x = x + self.attn(h, mask=mask, window=window)
+        x = x + self.attn(h, mask=mask, window=window, cache=cache, layer_idx=layer_idx)
         h = self.norm2(x)
         x = x + self.ffn(h)
         return x
@@ -136,11 +150,12 @@ class Engram(nn.Module):
         self.trigram = nn.Embedding(cfg.engram_buckets, cfg.engram_dim)
         self.proj = nn.Linear(2 * cfg.engram_dim, cfg.dim, bias=False)
 
-    def __call__(self, tokens: mx.array) -> mx.array:
+    def __call__(self, tokens: mx.array, prev1: mx.array | None = None, prev2: mx.array | None = None) -> mx.array:
         B, T = tokens.shape
-        zero = mx.zeros((B, 1), dtype=tokens.dtype)
-        prev1 = mx.concatenate([zero, tokens[:, :-1]], axis=1)
-        prev2 = mx.concatenate([zero, zero, tokens[:, :-2]], axis=1)
+        if prev1 is None:
+            zero = mx.zeros((B, 1), dtype=tokens.dtype)
+            prev1 = mx.concatenate([zero, tokens[:, :-1]], axis=1)
+            prev2 = mx.concatenate([zero, zero, tokens[:, :-2]], axis=1)
 
         h2 = (prev1 * 8191 + tokens * 17) % self.buckets
         h3 = (prev2 * 131071 + prev1 * 8191 + tokens * 17) % self.buckets
@@ -179,18 +194,28 @@ class Muri(nn.Module):
                 mx.random.normal(self.engram.proj.weight.shape) * std
             )
 
-    def __call__(self, tokens: mx.array) -> mx.array:
+    def __call__(self, tokens: mx.array, cache=None, history: mx.array | None = None) -> mx.array:
         x0 = self.tok_emb(tokens)
         x = x0
-        engram_out = self.engram(tokens) if self.cfg.use_engram else None
+        if self.cfg.use_engram:
+            if history is not None and tokens.shape[1] == 1:
+                B, L = history.shape
+                zero = mx.zeros((B, 1), dtype=history.dtype)
+                prev1 = history[:, -2:-1] if L >= 2 else zero
+                prev2 = history[:, -3:-2] if L >= 3 else zero
+                engram_out = self.engram(tokens, prev1=prev1, prev2=prev2)
+            else:
+                engram_out = self.engram(tokens)
+        else:
+            engram_out = None
         T = tokens.shape[1]
-        mask = "causal"
+        mask = "causal" if not (cache is not None and T == 1) else None
         window = -1
 
         for i, block in enumerate(self.blocks):
             if engram_out is not None:
                 x = x + self.engram_gates[i] * engram_out
-            x = block(x, x0, mask=mask, window=window)
+            x = block(x, x0, mask=mask, window=window, cache=cache, layer_idx=i)
         x = self.norm(x)
         if self.cfg.tie_embeddings:
             logits = self.tok_emb.as_linear(x)

@@ -82,13 +82,19 @@ def generate(
 
     rng = np.random.default_rng(seed)
     ids = list(prompt)
+    cache = [None] * model.cfg.n_layers
+    all_ids = mx.array([prompt], dtype=mx.int32)
+    logits = model(all_ids, cache=cache)
+    last = logits[0, -1, :]
     for _ in range(max_tokens):
-        logits = model(mx.array([ids]))
-        logits = np.array(logits[0, -1, :].astype(mx.float32))
-        nxt = sample_next(logits, temp, top_k, rng, seen=ids, repeat_penalty=repeat_penalty)
+        last_np = np.array(last.astype(mx.float32))
+        nxt = sample_next(last_np, temp, top_k, rng, seen=ids, repeat_penalty=repeat_penalty)
         if nxt == EOS:
             break
         ids.append(nxt)
+        all_ids = mx.concatenate([all_ids, mx.array([[nxt]], dtype=mx.int32)], axis=1)
+        logits = model(mx.array([[nxt]], dtype=mx.int32), cache=cache, history=all_ids)
+        last = logits[0, -1, :]
     out_ids = ids[len(prompt):]
     return tok.decode(out_ids)
 
